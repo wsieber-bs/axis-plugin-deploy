@@ -1,0 +1,300 @@
+name: Axis Satellite Deploy
+
+on:
+  repository_dispatch:
+    types:
+      - axis_plugin_deploy
+
+permissions:
+  contents: read
+
+concurrency:
+  group: axis-deploy-${{ github.event.client_payload.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      AXIS_SHARED_SECRET: ${{ secrets.AXIS_DEPLOY_SHARED_SECRET }}
+      AXIS_SSH_PRIVATE_KEY: ${{ secrets.AXIS_DEPLOY_SSH_PRIVATE_KEY }}
+      AXIS_SSH_PASSPHRASE: ${{ secrets.AXIS_DEPLOY_SSH_PASSPHRASE }}
+
+    steps:
+      - name: Validate dispatch payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${{ github.event.client_payload.axis_url }}"
+          test -n "${{ github.event.client_payload.job_id }}"
+
+      - name: Prepare runner tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y unzip rsync jq openssh-client
+
+      - name: Claim deploy job from Axis
+        id: claim
+        shell: bash
+        env:
+          AXIS_URL: ${{ github.event.client_payload.axis_url }}
+          JOB_ID: ${{ github.event.client_payload.job_id }}
+        run: |
+          set -euo pipefail
+          HTTP_CODE="$(curl -sSL \
+            -X POST \
+            "${AXIS_URL%/}/deploy-jobs/${JOB_ID}/claim" \
+            -H "Authorization: Bearer ${AXIS_SHARED_SECRET}" \
+            -H "Content-Type: application/json" \
+            -o "$RUNNER_TEMP/axis-job.json" \
+            -w '%{http_code}')"
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "Axis claim request failed with HTTP $HTTP_CODE"
+            if [ -f "$RUNNER_TEMP/axis-job.json" ]; then
+              cat "$RUNNER_TEMP/axis-job.json"
+            fi
+            if [ "$HTTP_CODE" = "409" ]; then
+              echo "This Axis deploy job was already claimed. Trigger a new Push to Satellite from Axis instead of rerunning an older GitHub Actions run."
+            fi
+            exit 1
+          fi
+
+          echo "job_json=$RUNNER_TEMP/axis-job.json" >> "$GITHUB_OUTPUT"
+          echo "job_id=$(jq -r '.job_id' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "job_type=$(jq -r '.job_type // "plugin"' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "package_url=$(jq -r '.package_url' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "plugin_file=$(jq -r '.plugin_file' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "axis_version=$(jq -r '.axis_version' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "target_version=$(jq -r '.target_version // empty' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "report_url=$(jq -r '.report_url' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "report_token=$(jq -r '.report_token' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "ssh_login=$(jq -r '.deploy.ssh_login' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "wp_root=$(jq -r '.deploy.root' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "target_name=$(jq -r '.deploy.target_name' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+          echo "is_single=$(jq -r '.deploy.is_single' "$RUNNER_TEMP/axis-job.json")" >> "$GITHUB_OUTPUT"
+
+      - name: Download plugin package from Axis
+        if: ${{ steps.claim.outputs.job_type == 'plugin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL "${{ steps.claim.outputs.package_url }}" -o "$RUNNER_TEMP/plugin-package.zip"
+          unzip -q "$RUNNER_TEMP/plugin-package.zip" -d "$RUNNER_TEMP/plugin-package"
+
+      - name: Configure SSH credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          KEY_CONTENT="$(printf '%s' "$AXIS_SSH_PRIVATE_KEY" | perl -0pe 's/\r//g; s/\\n/\n/g')"
+          printf '%s\n' "$KEY_CONTENT" > "$HOME/.ssh/axis_deploy_key"
+          chmod 600 "$HOME/.ssh/axis_deploy_key"
+
+          KEY_FIRST_LINE="$(head -n 1 "$HOME/.ssh/axis_deploy_key" || true)"
+          case "$KEY_FIRST_LINE" in
+            "-----BEGIN OPENSSH PRIVATE KEY-----"|"-----BEGIN RSA PRIVATE KEY-----"|"-----BEGIN EC PRIVATE KEY-----"|"-----BEGIN PRIVATE KEY-----")
+              ;;
+            ssh-*)
+              echo "AXIS_DEPLOY_SSH_PRIVATE_KEY appears to contain a public key. Store the private key, not the .pub key."
+              exit 1
+              ;;
+            *)
+              echo "AXIS_DEPLOY_SSH_PRIVATE_KEY does not look like a valid private key. Re-save the GitHub secret with the full private key contents."
+              exit 1
+              ;;
+          esac
+
+          {
+            printf '%s\n' 'Host *'
+            printf '%s\n' "  IdentityFile $HOME/.ssh/axis_deploy_key"
+            printf '%s\n' '  IdentitiesOnly yes'
+            printf '%s\n' '  StrictHostKeyChecking yes'
+          } > "$HOME/.ssh/config"
+          chmod 600 "$HOME/.ssh/config"
+
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+          if [ -n "${AXIS_SSH_PASSPHRASE:-}" ]; then
+            {
+              printf '%s\n' '#!/bin/sh'
+              printf '%s\n' 'printf '"'"'%s\n'"'"' "$AXIS_SSH_PASSPHRASE"'
+            } > "$RUNNER_TEMP/axis-askpass.sh"
+            chmod +x "$RUNNER_TEMP/axis-askpass.sh"
+            DISPLAY=:0 SSH_ASKPASS="$RUNNER_TEMP/axis-askpass.sh" SSH_ASKPASS_REQUIRE=force setsid ssh-add "$HOME/.ssh/axis_deploy_key" < /dev/null
+          else
+            ssh-add "$HOME/.ssh/axis_deploy_key"
+          fi
+
+          SSH_HOST="${{ steps.claim.outputs.ssh_login }}"
+          SSH_HOST="${SSH_HOST#*@}"
+          SSH_HOST="${SSH_HOST%%:*}"
+          ssh-keyscan -H "$SSH_HOST" >> "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+
+      - name: Deploy plugin over SSH
+        id: deploy
+        if: ${{ steps.claim.outputs.job_type == 'plugin' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          SSH_LOGIN: ${{ steps.claim.outputs.ssh_login }}
+          WP_ROOT: ${{ steps.claim.outputs.wp_root }}
+          PLUGIN_FILE: ${{ steps.claim.outputs.plugin_file }}
+          TARGET_NAME: ${{ steps.claim.outputs.target_name }}
+          IS_SINGLE: ${{ steps.claim.outputs.is_single }}
+          JOB_ID: ${{ steps.claim.outputs.job_id }}
+          AXIS_VERSION: ${{ steps.claim.outputs.axis_version }}
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee "$RUNNER_TEMP/deploy-step.log") 2>&1
+          trap 'status=$?; if [ -f "$RUNNER_TEMP/deploy-step.log" ]; then tail -n 40 "$RUNNER_TEMP/deploy-step.log" | sed "s/[^[:print:][:space:]]//g" | tr "\n" " " | sed "s/  */ /g" | cut -c1-1800 > "$RUNNER_TEMP/deploy-message.txt"; else echo "Deploy command failed." > "$RUNNER_TEMP/deploy-message.txt"; fi; exit $status' ERR
+
+          SSH_ARGS="-o BatchMode=yes -o StrictHostKeyChecking=yes"
+          REMOTE_STAGE_ROOT="${WP_ROOT%/}/wp-content/axis-deploy/stage-${JOB_ID}"
+          REMOTE_STAGE="${REMOTE_STAGE_ROOT}/${TARGET_NAME}"
+          REMOTE_TARGET="${WP_ROOT%/}/wp-content/plugins/${TARGET_NAME}"
+          REMOTE_BACKUP="${WP_ROOT%/}/wp-content/plugins/.axis-backup-${TARGET_NAME}-${JOB_ID}"
+          REMOTE_TARGET_DIR="$(dirname "$REMOTE_TARGET")"
+          REMOTE_PLUGIN_MAIN="${WP_ROOT%/}/wp-content/plugins/${PLUGIN_FILE}"
+
+          read_remote_version() {
+            local remote_file="$1"
+            local remote_file_escaped
+            remote_file_escaped="$(printf '%q' "$remote_file")"
+            ssh $SSH_ARGS "$SSH_LOGIN" "if [ -f $remote_file_escaped ]; then cat $remote_file_escaped; fi" \
+              | awk 'tolower($0) ~ /^[[:space:]/*#@]*version:[[:space:]]*/ { line=$0; sub(/^[[:space:]/*#@]*[Vv][Ee][Rr][Ss][Ii][Oo][Nn]:[[:space:]]*/, "", line); print line; exit }'
+          }
+
+          echo "Deploy target: $SSH_LOGIN"
+          echo "WordPress root: $WP_ROOT"
+          echo "Plugin target: $REMOTE_TARGET"
+          echo "Plugin main file: $REMOTE_PLUGIN_MAIN"
+          echo "Remote stage: $REMOTE_STAGE"
+          echo "Single-file plugin: $IS_SINGLE"
+          echo "Verifying remote WordPress root exists..."
+          ssh $SSH_ARGS "$SSH_LOGIN" "test -d $(printf '%q' "$WP_ROOT")"
+          echo "Remote WordPress root is reachable."
+
+          FROM_VERSION="$(read_remote_version "$REMOTE_PLUGIN_MAIN" | tr -d '\r' | head -n 1)"
+          echo "Remote version before deploy: ${FROM_VERSION:-unknown}"
+
+          if [ "$IS_SINGLE" = "true" ]; then
+            LOCAL_SOURCE="$RUNNER_TEMP/plugin-package/${TARGET_NAME}"
+            echo "Uploading single plugin file from $LOCAL_SOURCE"
+            ssh $SSH_ARGS "$SSH_LOGIN" "mkdir -p \"$(dirname "$REMOTE_STAGE")\""
+            rsync -az -e "ssh $SSH_ARGS" "$LOCAL_SOURCE" "${SSH_LOGIN}:${REMOTE_STAGE}"
+          else
+            LOCAL_SOURCE="$RUNNER_TEMP/plugin-package/${TARGET_NAME}/"
+            echo "Uploading plugin directory from $LOCAL_SOURCE"
+            ssh $SSH_ARGS "$SSH_LOGIN" "mkdir -p \"$REMOTE_STAGE\""
+            rsync -az --delete -e "ssh $SSH_ARGS" "$LOCAL_SOURCE" "${SSH_LOGIN}:${REMOTE_STAGE}/"
+          fi
+
+          REMOTE_SCRIPT="set -e; mkdir -p $(printf '%q' "$REMOTE_TARGET_DIR"); if [ -e $(printf '%q' "$REMOTE_BACKUP") ]; then rm -rf $(printf '%q' "$REMOTE_BACKUP"); fi; if [ -e $(printf '%q' "$REMOTE_TARGET") ]; then mv $(printf '%q' "$REMOTE_TARGET") $(printf '%q' "$REMOTE_BACKUP"); fi; mv $(printf '%q' "$REMOTE_STAGE") $(printf '%q' "$REMOTE_TARGET"); rm -rf $(printf '%q' "$REMOTE_STAGE_ROOT"); if [ -e $(printf '%q' "$REMOTE_BACKUP") ]; then rm -rf $(printf '%q' "$REMOTE_BACKUP"); fi"
+          echo "Swapping staged plugin into place on remote host..."
+          ssh $SSH_ARGS "$SSH_LOGIN" "bash -lc $(printf '%q' "$REMOTE_SCRIPT")"
+
+          TO_VERSION="$(read_remote_version "$REMOTE_PLUGIN_MAIN" | tr -d '\r' | head -n 1)"
+          if [ -z "$TO_VERSION" ]; then
+            echo "GitHub Actions deployed the plugin files, but could not read the remote plugin version from $REMOTE_PLUGIN_MAIN." > "$RUNNER_TEMP/deploy-message.txt"
+            exit 1
+          fi
+
+          if [ -n "$AXIS_VERSION" ] && [ "$TO_VERSION" != "$AXIS_VERSION" ]; then
+            printf 'GitHub Actions deployed the plugin files, but the remote plugin still reports version %s instead of %s.' "$TO_VERSION" "$AXIS_VERSION" > "$RUNNER_TEMP/deploy-message.txt"
+            exit 1
+          fi
+
+          printf 'GitHub Actions deployed the plugin over SSH and verified remote version %s.' "$TO_VERSION" > "$RUNNER_TEMP/deploy-message.txt"
+          echo "from_version=${FROM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "to_version=${TO_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Update WordPress core over SSH
+        id: deploy_core
+        if: ${{ steps.claim.outputs.job_type == 'wordpress-core' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          SSH_LOGIN: ${{ steps.claim.outputs.ssh_login }}
+          WP_ROOT: ${{ steps.claim.outputs.wp_root }}
+          TARGET_VERSION: ${{ steps.claim.outputs.target_version }}
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee "$RUNNER_TEMP/deploy-step.log") 2>&1
+          trap 'status=$?; tail -n 40 "$RUNNER_TEMP/deploy-step.log" | tr "\n" " " | cut -c1-1800 > "$RUNNER_TEMP/deploy-message.txt"; exit $status' ERR
+          SSH_ARGS="-o BatchMode=yes -o StrictHostKeyChecking=yes"
+          FROM_VERSION="$(ssh $SSH_ARGS "$SSH_LOGIN" "wp --path=$(printf '%q' "$WP_ROOT") --skip-plugins --skip-themes core version")"
+          ssh $SSH_ARGS "$SSH_LOGIN" "wp --path=$(printf '%q' "$WP_ROOT") --skip-plugins --skip-themes core update --version=$(printf '%q' "$TARGET_VERSION")"
+          ssh $SSH_ARGS "$SSH_LOGIN" "wp --path=$(printf '%q' "$WP_ROOT") --skip-plugins --skip-themes core update-db"
+          TO_VERSION="$(ssh $SSH_ARGS "$SSH_LOGIN" "wp --path=$(printf '%q' "$WP_ROOT") --skip-plugins --skip-themes core version")"
+          test "$TO_VERSION" = "$TARGET_VERSION"
+          printf 'GitHub Actions updated WordPress core over SSH and verified version %s.' "$TO_VERSION" > "$RUNNER_TEMP/deploy-message.txt"
+          echo "from_version=${FROM_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "to_version=${TO_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Report successful deploy back to Axis
+        if: ${{ always() && steps.claim.outcome == 'success' && (steps.deploy.outcome == 'success' || steps.deploy_core.outcome == 'success') }}
+        shell: bash
+        env:
+          REPORT_URL: ${{ steps.claim.outputs.report_url }}
+          REPORT_TOKEN: ${{ steps.claim.outputs.report_token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FROM_VERSION: ${{ steps.deploy.outputs.from_version || steps.deploy_core.outputs.from_version }}
+          TO_VERSION: ${{ steps.deploy.outputs.to_version || steps.deploy_core.outputs.to_version }}
+        run: |
+          set -euo pipefail
+          MESSAGE="$(cat "$RUNNER_TEMP/deploy-message.txt")"
+          jq -n \
+            --arg status "success" \
+            --arg message "$MESSAGE" \
+            --arg run_url "$RUN_URL" \
+            --arg from_version "$FROM_VERSION" \
+            --arg to_version "$TO_VERSION" \
+            '{status:$status,message:$message,run_url:$run_url,from_version:$from_version,to_version:$to_version}' \
+          | curl -fsSL \
+              -X POST \
+              "$REPORT_URL" \
+              -H "Authorization: Bearer ${AXIS_SHARED_SECRET}" \
+              -H "X-Axis-Report-Token: ${REPORT_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary @-
+
+      - name: Report failed deploy back to Axis
+        if: ${{ always() && steps.claim.outcome == 'success' && steps.deploy.outcome != 'success' && steps.deploy_core.outcome != 'success' }}
+        shell: bash
+        env:
+          REPORT_URL: ${{ steps.claim.outputs.report_url }}
+          REPORT_TOKEN: ${{ steps.claim.outputs.report_token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/deploy-message.txt" ]; then
+            MESSAGE="$(cat "$RUNNER_TEMP/deploy-message.txt")"
+          else
+            MESSAGE="GitHub Actions deploy failed."
+          fi
+
+          jq -n \
+            --arg status "failed" \
+            --arg message "$MESSAGE" \
+            --arg run_url "$RUN_URL" \
+            '{status:$status,message:$message,run_url:$run_url}' \
+          | curl -fsSL \
+              -X POST \
+              "$REPORT_URL" \
+              -H "Authorization: Bearer ${AXIS_SHARED_SECRET}" \
+              -H "X-Axis-Report-Token: ${REPORT_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary @-
+
+      - name: Fail workflow when deploy failed
+        if: ${{ always() && (steps.claim.outcome != 'success' || (steps.deploy.outcome != 'success' && steps.deploy_core.outcome != 'success')) }}
+        shell: bash
+        run: exit 1
